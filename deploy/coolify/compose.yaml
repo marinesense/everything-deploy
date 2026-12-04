@@ -13,14 +13,21 @@ services:
       - SERVICE_FQDN_EMAIL_80=https://email.marinesense.in
     restart: unless-stopped
 
+  # Keeps its books on this server, in the accounting-data volume. See README.md.
   accounting:
     build:
       context: .
-      dockerfile: deploy/coolify/Dockerfile
-      args:
-        APP: accounting
+      dockerfile: deploy/coolify/Dockerfile.accounting
     expose:
-      - "80"
+      - "8080"
     environment:
-      - SERVICE_FQDN_ACCOUNTING_80=https://accounting.marinesense.in
+      - SERVICE_FQDN_ACCOUNTING_8080=https://accounting.marinesense.in
+      # The first person who can sign in. Only read while there are no users.
+      - ACCOUNTING_ADMIN_USER=${ACCOUNTING_ADMIN_USER:-}
+      - ACCOUNTING_ADMIN_PASSWORD=${ACCOUNTING_ADMIN_PASSWORD:-}
+    volumes:
+      - accounting-data:/data
     restart: unless-stopped
+
+volumes:
+  accounting-data:
