@@ -1,14 +1,21 @@
 /**
- * Stands in for the Puter SDK: the parts of window.puter that the Accounting
- * app uses, backed by this site's own server (server.mjs).
+ * Stands in for the Puter SDK: the parts of window.puter that the apps use,
+ * backed by this site's own server (server.mjs). There is deliberately no
+ * puter.ai, so apps that offer AI keep it hidden and nothing leaves the server.
+ *
+ * window.puter is set once the server has said who is signed in (or never, if
+ * it cannot be reached: then window.__puterFailed is set). Code that looks for
+ * it straight away awaits window.__storageReady first.
  */
 (() => {
-  const SIGNED_OUT = 'accounting:signing-out';
+  const SIGNED_OUT = 'storage:signing-out';
   let user = null;
+  let ready;
+  window.__storageReady = new Promise((resolve) => { ready = resolve; });
 
   /** A fetch that never gets an answer throws a TypeError, which the app takes as being offline. */
   async function send(path, { body = '{}', headers = {}, signal } = {}) {
-    const res = await fetch(`/api/${path}`, { method: 'POST', body, signal, cache: 'no-store', headers: { 'Content-Type': 'application/json', 'X-Accounting': '1', ...headers } });
+    const res = await fetch(`/api/${path}`, { method: 'POST', body, signal, cache: 'no-store', headers: { 'Content-Type': 'application/json', 'X-App-Storage': '1', ...headers } });
     if (res.ok) return res;
     const message = (await res.json().catch(() => null))?.error || `The server answered ${res.status}`;
     // The app keeps the change and tries again on these codes; on any other it
@@ -48,7 +55,7 @@
   }
 
   let asking = null;
-  function askToSignIn(intro = 'Use the account you were given for these books.') {
+  function askToSignIn(intro = 'Use the account you were given for this app.') {
     asking ||= new Promise((resolve, reject) => {
       const dialog = document.createElement('dialog');
       dialog.className = 'sign-in';
@@ -123,8 +130,17 @@
       const body = data instanceof Blob ? data : new Blob([data], { type: 'text/plain' });
       return (await call('files/write', { body, headers: { 'Content-Type': body.type || 'application/octet-stream', 'X-File-Path': encodeURIComponent(path), 'X-File-Dedupe': dedupeName ? '1' : '0' } })).json();
     },
-    read: async (path) => (await call('files/read', { body: JSON.stringify({ path }) })).blob(),
+    read: async (path) => {
+      try {
+        return await (await call('files/read', { body: JSON.stringify({ path }) })).blob();
+      } catch (err) {
+        // The code Puter gives a missing file, which the apps look for.
+        if (err.status === 404) err.code = 'subject_does_not_exist';
+        throw err;
+      }
+    },
     delete: (path) => json('files/delete', { path }),
+    readdir: (path) => json('files/list', { path }),
   };
 
   const auth = {
@@ -142,6 +158,14 @@
 
   // The app asks isSignedIn() as soon as window.puter exists, so find out first.
   (async () => {
+    try {
+      await start();
+    } finally {
+      ready();
+    }
+  })();
+
+  async function start() {
     const signal = AbortSignal.timeout(10000);
     try {
       if (localStorage.getItem(SIGNED_OUT)) {
@@ -156,5 +180,5 @@
       }
     }
     window.puter = { env: 'web', auth, kv, fs };
-  })();
+  }
 })();

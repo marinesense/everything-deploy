@@ -13,11 +13,14 @@ services:
       - SERVICE_FQDN_EMAIL_80=https://email.marinesense.in
     restart: unless-stopped
 
-  # Keeps its books on this server, in the accounting-data volume. See README.md.
+  # The apps below keep their data on this server, each in its own volume. See README.md.
   accounting:
     build:
       context: .
-      dockerfile: deploy/coolify/Dockerfile.accounting
+      dockerfile: deploy/coolify/Dockerfile.app
+      args:
+        APP: accounting
+        UPSTREAM_REF: 43cc95d85d3127cf82517e8f4ae0d1d605c8ae6f
     expose:
       - "8080"
     environment:
@@ -29,5 +32,44 @@ services:
       - accounting-data:/data
     restart: unless-stopped
 
+  # One shared set of leads, companies and deals for everyone who signs in.
+  crm:
+    build:
+      context: .
+      dockerfile: deploy/coolify/Dockerfile.app
+      args:
+        APP: crm
+        UPSTREAM_REF: 3c2e9ac2e451abd5e3fbc9392058cefbdc04b054
+    expose:
+      - "8080"
+    environment:
+      - SERVICE_FQDN_CRM_8080=https://crm.marinesense.in
+      - ADMIN_USER=${CRM_ADMIN_USER:-}
+      - ADMIN_PASSWORD=${CRM_ADMIN_PASSWORD:-}
+    volumes:
+      - crm-data:/data
+    restart: unless-stopped
+
+  # Each person who signs in has a timesheet of their own (PER_USER).
+  tt:
+    build:
+      context: .
+      dockerfile: deploy/coolify/Dockerfile.app
+      args:
+        APP: time-tracking
+        UPSTREAM_REF: 3c2e9ac2e451abd5e3fbc9392058cefbdc04b054
+    expose:
+      - "8080"
+    environment:
+      - SERVICE_FQDN_TT_8080=https://tt.marinesense.in
+      - PER_USER=1
+      - ADMIN_USER=${TT_ADMIN_USER:-}
+      - ADMIN_PASSWORD=${TT_ADMIN_PASSWORD:-}
+    volumes:
+      - time-tracking-data:/data
+    restart: unless-stopped
+
 volumes:
   accounting-data:
+  crm-data:
+  time-tracking-data:

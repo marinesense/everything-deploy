@@ -1,8 +1,8 @@
 {
-  "name": "accounting-storage",
+  "name": "app-storage",
   "private": true,
   "type": "module",
-  "description": "Serves the Accounting app and keeps its books in a local SQLite database",
+  "description": "Serves an app from HeyPuter/everything and keeps its records in a local SQLite database",
   "engines": { "node": ">=24" },
   "scripts": { "start": "node server.mjs", "test": "node --test" }
 }

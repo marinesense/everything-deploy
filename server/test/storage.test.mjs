@@ -9,6 +9,18 @@ import { createApp } from '../server.mjs';
 const PASSWORD = 'a long test password';
 let dir, app, base;
 
+/** A second server on the same kind of folder, e.g. with records kept per person. */
+async function startApp(options) {
+  const other = createApp({ dataDir: join(dir, `data-${options.name}`), appDir: join(dir, 'dist'), ...options });
+  await new Promise((r) => other.server.listen(0, '127.0.0.1', r));
+  return { ...other, base: `http://127.0.0.1:${other.server.address().port}` };
+}
+async function stopApp(other) {
+  other.server.closeAllConnections();
+  await new Promise((r) => other.server.close(r));
+  other.store.close();
+}
+
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'accounting-'));
   mkdirSync(join(dir, 'dist/assets'), { recursive: true });
@@ -33,16 +45,16 @@ const signIn = async (password = PASSWORD, username = 'ana') => {
 };
 
 /** storage-client.js as a browser would run it, already holding `cookie`. */
-async function browser(cookie) {
+async function browser(cookie, at = base) {
   const window = {};
   const storage = new Map();
   const context = {
     window, Blob, AbortSignal, TypeError, Error, setTimeout,
     localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: (k) => storage.delete(k) },
-    fetch: (path, init) => fetch(base + path, { ...init, headers: { ...init.headers, cookie } }),
+    fetch: (path, init) => fetch(at + path, { ...init, headers: { ...init.headers, cookie } }),
   };
   runInNewContext(readFileSync(new URL('../storage-client.js', import.meta.url), 'utf8'), context);
-  for (let i = 0; i < 200 && !window.puter && !window.__puterFailed; i++) await new Promise((r) => setTimeout(r, 10));
+  await window.__storageReady;
   return window;
 }
 
@@ -135,7 +147,7 @@ test('files keep their bytes, do not overwrite each other, and cannot run as pag
   const page = await fs.write('attachments/x/a.html', new Blob(['<script>1</script>'], { type: 'text/html' }));
   assert.equal((await fs.read(page.path)).type, 'application/octet-stream');
   await fs.delete(a.path);
-  await assert.rejects(fs.read(a.path), { code: 'http_404' });
+  await assert.rejects(fs.read(a.path), { code: 'subject_does_not_exist' });
   await assert.rejects(fs.write('big', new Blob([new Uint8Array(25 * 1024 * 1024 + 1)])));
 });
 
@@ -166,4 +178,60 @@ test('only the built app is served', async () => {
   assert.match(await (await fetch(base)).text(), /Accounting/);
   assert.match((await fetch(`${base}/assets/a.js`)).headers.get('cache-control'), /immutable/);
   for (const path of ['/data/accounting.db', '/..%2fdata/accounting.db', '/%2e%2e/data/accounting.db', '/server.mjs']) assert.equal((await fetch(base + path)).status, 404, path);
+});
+
+test('folders list the files directly inside them', async () => {
+  const { fs } = (await browser((await signIn()).cookie)).puter;
+  await fs.write('backups/crm-1.json', '{}', { createMissingParents: true });
+  await fs.write('backups/crm-2.json', '{"a":1}');
+  await fs.write('backups/old/crm-0.json', '{}');
+  await fs.write('backupsx/crm-9.json', '{}');
+  assert.deepEqual((await fs.readdir('backups')).map((f) => [f.name, f.path, f.size]), [['crm-1.json', 'backups/crm-1.json', 2], ['crm-2.json', 'backups/crm-2.json', 7]]);
+  assert.deepEqual(await fs.readdir('nothing-here'), []);
+});
+
+test('pages send either app header', async () => {
+  const { cookie } = await signIn();
+  assert.equal((await fetch(`${base}/api/me`, { method: 'POST', headers: { cookie, 'X-App-Storage': '1' } })).status, 200);
+  assert.equal((await fetch(`${base}/api/me`, { method: 'POST', headers: { cookie, 'X-Accounting': '1' } })).status, 200);
+});
+
+test('with records kept per person, nobody sees anyone else\'s', async () => {
+  const tt = await startApp({ name: 'time-tracking', perUser: true });
+  try {
+    await tt.store.users.add('ana', PASSWORD);
+    await tt.store.users.add('ben', PASSWORD);
+    const login = async (username) => {
+      const res = await fetch(`${tt.base}/api/sign-in`, { method: 'POST', headers: { 'X-App-Storage': '1' }, body: JSON.stringify({ username, password: PASSWORD }) });
+      assert.match(res.headers.get('set-cookie'), /^__Host-time-tracking=/);
+      return (await browser(res.headers.get('set-cookie').split(';')[0], tt.base)).puter;
+    };
+    const ana = await login('ana');
+    const ben = await login('ben');
+    await ana.kv.set('hourly:settings:v1', { rate: 1 });
+    await ana.kv.set([{ key: 'm:1', value: 1 }, { key: 'm:2', value: 2 }]);
+    const file = await ana.fs.write('hourly-data/entries-2026-12.json', '[1]');
+    assert.equal(file.path, 'hourly-data/entries-2026-12.json');
+    assert.equal(await ben.kv.get('hourly:settings:v1'), null);
+    assert.deepEqual((await ben.kv.list({ pattern: '' })).items, []);
+    await assert.rejects(ben.fs.read('hourly-data/entries-2026-12.json'), { code: 'subject_does_not_exist' });
+    assert.deepEqual(await ben.fs.readdir('hourly-data'), []);
+    await ben.fs.delete('hourly-data/entries-2026-12.json');
+    await ben.kv.del('m:1');
+    assert.deepEqual(await ana.kv.get('hourly:settings:v1'), { rate: 1 });
+    assert.equal(await (await ana.fs.read('hourly-data/entries-2026-12.json')).text(), '[1]');
+    assert.deepEqual((await ana.fs.readdir('hourly-data')).map((f) => f.path), ['hourly-data/entries-2026-12.json']);
+    const page = await ana.kv.list({ pattern: 'm:', limit: 1 });
+    assert.deepEqual(page.items, [{ key: 'm:1', value: 1 }]);
+    assert.deepEqual((await ana.kv.list({ pattern: 'm:', limit: 1, cursor: page.cursor })).items, [{ key: 'm:2', value: 2 }]);
+    assert.ok(tt.store.snapshots.daily().endsWith('.db'));
+    assert.match(tt.store.snapshots.list()[0], /^time-tracking-\d{4}-\d\d-\d\d\.db$/);
+  } finally {
+    await stopApp(tt);
+  }
+});
+
+test('the stand-in offers no AI, so nothing is sent to a model', async () => {
+  const { puter } = await browser((await signIn()).cookie);
+  assert.equal(puter.ai, undefined);
 });

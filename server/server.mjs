@@ -1,5 +1,6 @@
 /**
- * Serves the built Accounting app and the storage it uses in place of Puter's cloud.
+ * Serves one built app from HeyPuter/everything and the storage it uses in
+ * place of Puter's cloud.
  *
  * Every API call is a POST: the app's service worker answers repeated GETs on
  * this origin from its cache, which would show old books.
@@ -11,14 +12,13 @@ import { pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { BadRequest, SESSION_DAYS, openStore } from './store.mjs';
 
-const COOKIE = '__Host-accounting';
 const MAX_JSON = 8 * 1024 * 1024;
 const MAX_FILE = 25 * 1024 * 1024;
 const MAX_FAILURES = 10;
 const FAILURE_WINDOW = 15 * 60 * 1000;
 const MAX_CONCURRENT_SIGN_INS = 4;
 
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.ico': 'image/x-icon', '.svg': 'image/svg+xml' };
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.ico': 'image/x-icon', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json', '.webp': 'image/webp', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8' };
 // The app opens attachments as pages of this site, so anything that could run
 // a script there (HTML, SVG) is handed over as a plain download instead.
 const VIEWABLE = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'text/plain', 'text/csv']);
@@ -72,8 +72,14 @@ async function readJson(req) {
   return body;
 }
 
-export function createApp({ dataDir, appDir }) {
-  const store = openStore(dataDir);
+/**
+ * `name` names the database and the session cookie. With `perUser`, each
+ * person has records and files of their own; without it, everyone who signs
+ * in shares them.
+ */
+export function createApp({ dataDir, appDir, name = 'accounting', perUser = false }) {
+  const store = openStore(dataDir, { name });
+  const COOKIE = `__Host-${name}`;
   const app = loadApp(appDir);
   const failures = new Map(); // username -> times of recent failed sign-ins
   let signingIn = 0;
@@ -114,7 +120,8 @@ export function createApp({ dataDir, appDir }) {
     };
     if (req.method !== 'POST') throw new HttpError(405, 'Use POST');
     // Other sites cannot send this header, so they cannot act as a signed-in user.
-    if (req.headers['x-accounting'] !== '1') throw new HttpError(400, 'Missing header');
+    // (X-Accounting is what pages loaded before the server was shared send.)
+    if (req.headers['x-app-storage'] !== '1' && req.headers['x-accounting'] !== '1') throw new HttpError(400, 'Missing header');
 
     if (path === '/api/sign-in') {
       const { token, user } = await signIn(req);
@@ -128,26 +135,41 @@ export function createApp({ dataDir, appDir }) {
     const user = store.users.bySession(token);
     if (!user) throw new HttpError(401, 'Sign in first');
 
+    // Keys and file paths as stored: in perUser mode, inside the person's own space.
+    const scope = perUser ? `u/${user.id}/` : '';
+    const inScope = (v) => (typeof v === 'string' ? scope + v : v);
+    const outOfScope = (v) => (typeof v === 'string' ? v.slice(scope.length) : v);
+    const fileOut = (f) => ({ ...f, path: outOfScope(f.path) });
+
     switch (path) {
-      case '/api/me': return json(user);
-      case '/api/kv/get': return json(store.kv.get((await readJson(req)).key));
-      case '/api/kv/set': return json(store.kv.set((await readJson(req)).items));
-      case '/api/kv/del': return json(store.kv.del((await readJson(req)).keys));
-      case '/api/kv/incr': { const b = await readJson(req); return json(store.kv.incr(b.key, b.amount)); }
-      case '/api/kv/list': return json(store.kv.list(await readJson(req)));
+      case '/api/me': return json({ username: user.username, uuid: user.uuid });
+      case '/api/kv/get': return json(store.kv.get(inScope((await readJson(req)).key)));
+      case '/api/kv/set': {
+        const { items } = await readJson(req);
+        return json(store.kv.set(Array.isArray(items) ? items.map((i) => (i && typeof i === 'object' ? { ...i, key: inScope(i.key) } : i)) : items));
+      }
+      case '/api/kv/del': { const { keys } = await readJson(req); return json(store.kv.del(Array.isArray(keys) ? keys.map(inScope) : keys)); }
+      case '/api/kv/incr': { const b = await readJson(req); return json(store.kv.incr(inScope(b.key), b.amount)); }
+      case '/api/kv/list': {
+        const { prefix = '', limit, cursor = '' } = await readJson(req);
+        const page = store.kv.list({ prefix: inScope(prefix), limit, cursor: inScope(cursor || '') });
+        return json({ items: page.items.map((i) => ({ ...i, key: outOfScope(i.key) })), cursor: page.cursor && outOfScope(page.cursor) });
+      }
       case '/api/files/write': {
         let name;
         try { name = decodeURIComponent(req.headers['x-file-path'] || ''); } catch { throw new BadRequest('Invalid file path'); }
+        if (!name) throw new BadRequest('Invalid file path');
         const type = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-        return json(store.files.write(name, VIEWABLE.has(type) ? type : 'application/octet-stream', await readBody(req, MAX_FILE), { dedupe: req.headers['x-file-dedupe'] === '1' }));
+        return json(fileOut(store.files.write(inScope(name), VIEWABLE.has(type) ? type : 'application/octet-stream', await readBody(req, MAX_FILE), { dedupe: req.headers['x-file-dedupe'] === '1' })));
       }
       case '/api/files/read': {
-        const file = store.files.read((await readJson(req)).path);
+        const file = store.files.read(inScope((await readJson(req)).path));
         if (!file) throw new HttpError(404, 'No such file');
         res.writeHead(200, { 'Content-Type': file.type, 'Cache-Control': 'no-store' });
         return res.end(file.data);
       }
-      case '/api/files/delete': return json(store.files.delete((await readJson(req)).path));
+      case '/api/files/delete': return json(store.files.delete(inScope((await readJson(req)).path)));
+      case '/api/files/list': return json(store.files.list(inScope((await readJson(req)).path)).map(fileOut));
       default: throw new HttpError(404, 'Not found');
     }
   }
@@ -187,14 +209,17 @@ export function createApp({ dataDir, appDir }) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
-  const { DATA_DIR = '/data', APP_DIR = '/app/dist', PORT = '8080', ACCOUNTING_ADMIN_USER, ACCOUNTING_ADMIN_PASSWORD } = process.env;
-  const { server, store } = createApp({ dataDir: DATA_DIR, appDir: APP_DIR });
+  const { DATA_DIR = '/data', APP_DIR = '/app/dist', PORT = '8080', APP_ID = 'accounting', PER_USER } = process.env;
+  // ACCOUNTING_ADMIN_* are the names Accounting was first deployed with.
+  const ADMIN_USER = process.env.ADMIN_USER || process.env.ACCOUNTING_ADMIN_USER;
+  const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || process.env.ACCOUNTING_ADMIN_PASSWORD;
+  const { server, store } = createApp({ dataDir: DATA_DIR, appDir: APP_DIR, name: APP_ID, perUser: PER_USER === '1' });
   if (!store.users.list().length) {
-    if (ACCOUNTING_ADMIN_USER && ACCOUNTING_ADMIN_PASSWORD) {
-      await store.users.add(ACCOUNTING_ADMIN_USER, ACCOUNTING_ADMIN_PASSWORD);
-      console.log(`Created the first user, ${ACCOUNTING_ADMIN_USER}`);
+    if (ADMIN_USER && ADMIN_PASSWORD) {
+      await store.users.add(ADMIN_USER, ADMIN_PASSWORD);
+      console.log(`Created the first user, ${ADMIN_USER}`);
     } else {
-      console.warn('Nobody can sign in yet: set ACCOUNTING_ADMIN_USER and ACCOUNTING_ADMIN_PASSWORD, or run "node cli.mjs add-user <name>".');
+      console.warn('Nobody can sign in yet: set ADMIN_USER and ADMIN_PASSWORD, or run "node cli.mjs add-user <name>".');
     }
   }
   const snapshot = () => {
@@ -205,7 +230,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
   };
   snapshot();
   setInterval(snapshot, 60 * 60 * 1000);
-  server.listen(Number(PORT), () => console.log(`Accounting is listening on port ${PORT}`));
+  server.listen(Number(PORT), () => console.log(`${APP_ID} is listening on port ${PORT}${PER_USER === '1' ? ', with records kept apart per person' : ''}`));
   for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
     server.close(() => { store.close(); process.exit(0); });
     server.closeIdleConnections();
