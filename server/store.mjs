@@ -1,4 +1,4 @@
-/** The books, files, users and sessions, all in one SQLite database. */
+/** An app's records, files, users and sessions, all in one SQLite database. */
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
@@ -46,10 +46,12 @@ async function passwordMatches(password, stored) {
   return timingSafeEqual(hash, await scryptAsync(password, salt, 32, SCRYPT));
 }
 
-export function openStore(dataDir) {
+/** `name` names the database file and its snapshots, e.g. accounting.db and backups/accounting-<date>.db. */
+export function openStore(dataDir, { name = 'accounting' } = {}) {
+  if (!/^[a-z][a-z0-9-]*$/.test(name)) throw new Error(`Invalid store name: ${name}`);
   mkdirSync(dataDir, { recursive: true });
   const snapshotDir = join(dataDir, 'backups');
-  const db = new DatabaseSync(join(dataDir, 'accounting.db'), { timeout: 5000 });
+  const db = new DatabaseSync(join(dataDir, `${name}.db`), { timeout: 5000 });
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
   // Names this copy of the books. A restore changes it, so that browsers drop
@@ -66,6 +68,7 @@ export function openStore(dataDir) {
     fileWrite: db.prepare('INSERT INTO files VALUES (?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET type = excluded.type, size = excluded.size, data = excluded.data'),
     fileRead: db.prepare('SELECT type, data FROM files WHERE path = ?'),
     fileDelete: db.prepare('DELETE FROM files WHERE path = ?'),
+    fileList: db.prepare('SELECT path, size FROM files WHERE substr(path, 1, length(?)) = ? ORDER BY path'),
     userByName: db.prepare('SELECT * FROM users WHERE username = ?'),
     userBySession: db.prepare('SELECT u.id, u.username FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expire_at > ?'),
   };
@@ -140,9 +143,18 @@ export function openStore(dataDir) {
     },
     read: (path) => q.fileRead.get(checkPath(path)) || null,
     delete: (path) => { q.fileDelete.run(checkPath(path)); return true; },
+    /** The files directly inside the folder `dir` (subfolders are not listed). */
+    list(dir) {
+      const prefix = `${checkPath(dir).replace(/\/+$/, '')}/`;
+      return q.fileList.all(prefix, prefix)
+        .filter((f) => !f.path.slice(prefix.length).includes('/'))
+        .map((f) => ({ path: f.path, name: f.path.slice(prefix.length), size: f.size, is_dir: false }));
+    },
   };
 
   const describe = (u) => ({ username: u.username, uuid: `${db.prepare("SELECT value FROM meta WHERE key = 'books'").get().value}:${u.id}` });
+  // The server also needs the id, to keep each person's records apart where the app wants that.
+  const withId = (u) => Object.defineProperty(describe(u), 'id', { value: u.id });
   // Compared against when the username is unknown, so both cases take as long.
   const decoy = hashPassword(randomBytes(16).toString('hex'));
 
@@ -176,18 +188,18 @@ export function openStore(dataDir) {
     },
     bySession(token) {
       const user = token && q.userBySession.get(sha256(token), seconds());
-      return user ? describe(user) : null;
+      return user ? withId(user) : null;
     },
     signOut: (token) => { db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(token)); },
   };
 
   const snapshots = {
     dir: snapshotDir,
-    list: () => (existsSync(snapshotDir) ? readdirSync(snapshotDir).filter((f) => /^accounting-.*\.db$/.test(f)).sort() : []),
+    list: () => (existsSync(snapshotDir) ? readdirSync(snapshotDir).filter((f) => new RegExp(`^${name}-.*\\.db$`).test(f)).sort() : []),
     /** Write a consistent copy of the whole database and check that it can be read. */
-    create(name) {
+    create(label) {
       mkdirSync(snapshotDir, { recursive: true });
-      const target = join(snapshotDir, `accounting-${name}.db`);
+      const target = join(snapshotDir, `${name}-${label}.db`);
       const partial = `${target}.partial`;
       rmSync(partial, { force: true });
       db.prepare('VACUUM INTO ?').run(partial);
@@ -206,13 +218,13 @@ export function openStore(dataDir) {
       db.prepare('DELETE FROM sessions WHERE expire_at <= ?').run(seconds());
       q.expire.run(seconds());
       const today = new Date().toISOString().slice(0, 10);
-      if (snapshots.list().includes(`accounting-${today}.db`)) return null;
+      if (snapshots.list().includes(`${name}-${today}.db`)) return null;
       const made = snapshots.create(today);
-      const dated = snapshots.list().filter((f) => /^accounting-\d{4}-\d\d-\d\d\.db$/.test(f));
+      const dated = snapshots.list().filter((f) => new RegExp(`^${name}-\\d{4}-\\d\\d-\\d\\d\\.db$`).test(f));
       for (const old of dated.slice(0, -KEEP_SNAPSHOTS)) rmSync(join(snapshotDir, old));
       return made;
     },
-    /** Replace the books and files with a snapshot's. Users stay as they are; everyone has to sign in again. */
+    /** Replace the records and files with a snapshot's. Users stay as they are; everyone has to sign in again. */
     restore(file) {
       if (!existsSync(file)) throw new BadRequest(`No such file: ${file}`);
       const before = snapshots.create(`before-restore-${new Date().toISOString().replace(/[:.]/g, '-')}`);

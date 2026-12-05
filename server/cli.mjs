@@ -8,9 +8,9 @@ const USAGE = `Usage: node cli.mjs <command>
   add-user <name>        add one (asks for a password)
   set-password <name>    change a password and sign that person out everywhere
   remove-user <name>     remove one
-  snapshots              list the saved copies of the books
+  snapshots              list the saved copies of the database
   snapshot               save a copy now
-  restore <snapshot>     replace the books with a saved copy`;
+  restore <snapshot>     replace all records and files with a saved copy`;
 
 function ask(question, { hidden = false } = {}) {
   const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: process.stdin.isTTY });
@@ -24,7 +24,7 @@ const [command, name] = process.argv.slice(2);
 const needsName = ['add-user', 'set-password', 'remove-user', 'restore'].includes(command);
 if (!command || (needsName && !name)) { console.error(USAGE); process.exit(1); }
 
-const store = openStore(process.env.DATA_DIR || '/data');
+const store = openStore(process.env.DATA_DIR || '/data', { name: process.env.APP_ID || 'accounting' });
 try {
   switch (command) {
     case 'users': console.log(store.users.list().join('\n') || 'Nobody yet'); break;
@@ -34,9 +34,9 @@ try {
     case 'snapshots': console.log(store.snapshots.list().join('\n') || 'None yet'); break;
     case 'snapshot': console.log(`Saved ${store.snapshots.create(new Date().toISOString().replace(/[:.]/g, '-'))}`); break;
     case 'restore': {
-      if ((await ask(`Replace the books with ${basename(name)}? Type RESTORE to go ahead: `)) !== 'RESTORE') { console.log('Nothing was changed'); break; }
+      if ((await ask(`Replace all records and files with ${basename(name)}? Type RESTORE to go ahead: `)) !== 'RESTORE') { console.log('Nothing was changed'); break; }
       const before = store.snapshots.restore(join(store.snapshots.dir, basename(name)));
-      console.log(`Restored. The books as they were are in ${before}. Everyone has to sign in again.`);
+      console.log(`Restored. The database as it was is in ${before}. Everyone has to sign in again.`);
       break;
     }
     default: console.error(USAGE); process.exitCode = 1;
